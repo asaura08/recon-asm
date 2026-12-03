@@ -1,0 +1,2 @@
+# One reviewed, officially signed Nuclei template ID per line.
+# Empty by design: Nuclei will not run until this allowlist is populated.

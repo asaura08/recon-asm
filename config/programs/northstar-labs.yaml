@@ -1,0 +1,45 @@
+# Fictional portfolio fixture. Reserved .test domains cannot resolve on the
+# public Internet, and disabled programs never enqueue traffic.
+program: northstar-labs
+name: Northstar Labs (demo)
+enabled: false
+
+scope:
+  domains:
+    - northstar.test
+    - "*.northstar.test"
+  cidrs: []
+
+exclude:
+  - status.northstar.test
+  - "*.vendor.northstar.test"
+
+limits:
+  requests_per_second_per_host: 2
+  concurrency_per_host: 2
+  global_concurrency: 6
+  timeout_seconds: 10
+  crawl_depth: 2
+  max_urls_per_origin: 150
+  nuclei_request_units_per_origin: 200
+  daily_request_budget: 5000
+
+headers: {}
+
+features:
+  passive_recon: true
+  bbot: true
+  port_scan: false
+  crawling: true
+  screenshots: true
+  nuclei: true
+  oast: false
+  fuzzing: false
+
+schedule:
+  passive_interval_minutes: 120
+  http_refresh_minutes: 1440
+  change_confirmation_minutes: 10
+  deep_scan_cooldown_minutes: 1440
+
+notes: "Fictional disabled fixture for documentation and local UI demonstrations."

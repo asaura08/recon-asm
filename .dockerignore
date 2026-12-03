@@ -1,0 +1,11 @@
+.git
+.env
+secrets
+.pytest_cache
+__pycache__
+data
+runtime
+scope-inbox
+tests
+console/node_modules
+console/.vite

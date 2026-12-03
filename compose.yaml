@@ -1,0 +1,502 @@
+name: recon-asm
+
+x-logging: &default-logging
+  driver: local
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-runtime-environment: &runtime-environment
+  ASM_DATABASE_HOST: postgres
+  ASM_DATABASE_NAME: asm
+  ASM_DATABASE_USER: asm_runtime
+  ASM_DATABASE_PASSWORD_FILE: /run/secrets/runtime_password
+  ASM_REDIS_HOST: redis
+  ASM_REDIS_PORT: 6379
+  ASM_REDIS_USER: asm
+  ASM_REDIS_PASSWORD_FILE: /run/secrets/redis_password
+  ASM_PROGRAMS_DIR: /runtime/programs
+  ASM_EVIDENCE_DIR: /data/evidence
+  ASM_NUCLEI_ALLOWLIST: /app/config/nuclei-allowlist.txt
+  ASM_NUCLEI_TEMPLATES: /opt/nuclei-templates
+  ASM_LOG_LEVEL: ${ASM_LOG_LEVEL:-INFO}
+  ASM_POLL_SECONDS: ${ASM_POLL_SECONDS:-10}
+
+x-app-common: &app-common
+  image: ${ASM_IMAGE:?set ASM_IMAGE to recon-asm/controller:<git-sha>}
+  restart: "on-failure:5"
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt:
+    - no-new-privileges:true
+  environment: *runtime-environment
+  secrets:
+    - runtime_password
+    - redis_password
+  volumes:
+    - ./config:/app/config:ro
+    - ./runtime/programs:/runtime/programs:ro
+    - evidence:/data/evidence
+  tmpfs:
+    - /tmp:size=128m,mode=1777
+  logging: *default-logging
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    init-runtime-role:
+      condition: service_completed_successfully
+    init-evidence:
+      condition: service_completed_successfully
+    init-scope-config:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+    restart: "on-failure:5"
+    read_only: true
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1200m
+    cpus: 0.75
+    environment:
+      POSTGRES_DB: asm
+      POSTGRES_USER: asm
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /run/postgresql:size=16m,mode=3775
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U asm -d asm"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      data:
+        ipv4_address: 172.30.80.10
+      admin:
+        ipv4_address: 172.30.82.10
+    logging: *default-logging
+
+  redis:
+    image: redis:8.10.2-alpine@sha256:3811787313eba226a2ef38658c6ccb91cd5e110edc89c37767de373120a0e5a0
+    restart: "on-failure:5"
+    user: "10001:10001"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.20
+    command:
+      - redis-server
+      - --aclfile
+      - /run/secrets/redis_acl
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - noeviction
+    secrets:
+      - redis_acl
+      - redis_password
+    tmpfs:
+      - /data:size=96m,mode=700,uid=10001,gid=10001
+      - /tmp:size=16m,mode=1777
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_password) redis-cli --user asm ping | grep -qx PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      queue:
+        ipv4_address: 172.30.83.10
+    logging: *default-logging
+
+  init-evidence:
+    image: ${ASM_IMAGE:?set ASM_IMAGE to recon-asm/controller:<git-sha>}
+    restart: "no"
+    user: "0:10001"
+    read_only: true
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "FOWNER"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 64m
+    cpus: 0.10
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        marker=/data/evidence/.group-permissions-v1
+        chgrp 10001 /data/evidence
+        chmod 0770 /data/evidence
+        if [ -f "$$marker" ] && [ ! -L "$$marker" ]; then
+          exit 0
+        fi
+        find /data/evidence -type d -exec chgrp 10001 {} \; -exec chmod 0770 {} \;
+        find /data/evidence -type f -exec chgrp 10001 {} + -exec chmod 0660 {} +
+        : >"$$marker"
+        chmod 0660 "$$marker"
+    volumes:
+      - evidence:/data/evidence
+    network_mode: none
+    logging: *default-logging
+
+  init-scope-config:
+    image: ${ASM_IMAGE:?set ASM_IMAGE to recon-asm/controller:<git-sha>}
+    restart: "no"
+    user: "0:10001"
+    read_only: true
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "FOWNER"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 64m
+    cpus: 0.10
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        install -d -o 10001 -g 10001 -m 0770 /runtime/programs
+        for directory in incoming processing processed failed; do
+          install -d -o 10001 -g 10001 -m 0770 "/scope-inbox/$$directory"
+        done
+        for source in /seed-programs/*.yaml; do
+          [ -f "$$source" ] || continue
+          target="/runtime/programs/$$(basename "$$source")"
+          if [ -L "$$target" ]; then
+            echo "refusing symlinked runtime config: $$target" >&2
+            exit 1
+          fi
+          if [ ! -e "$$target" ]; then
+            install -o 10001 -g 10001 -m 0640 "$$source" "$$target"
+          fi
+        done
+        lock=/runtime/programs/.scope-import.lock
+        if [ -L "$$lock" ]; then
+          echo "refusing symlinked scope import lock: $$lock" >&2
+          exit 1
+        fi
+        if [ ! -e "$$lock" ]; then
+          install -o 10001 -g 10001 -m 0640 /dev/null "$$lock"
+        fi
+        find /runtime/programs -maxdepth 1 -type f -exec chown 10001:10001 {} +
+        find /runtime/programs -maxdepth 1 -type f -exec chmod 0640 {} +
+    volumes:
+      - ./config/programs:/seed-programs:ro
+      - ./runtime/programs:/runtime/programs
+      - ./scope-inbox:/scope-inbox
+    network_mode: none
+    logging: *default-logging
+
+  scope-importer:
+    image: ${ASM_IMAGE:?set ASM_IMAGE to recon-asm/controller:<git-sha>}
+    restart: "on-failure:5"
+    user: "10001:10001"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 32
+    mem_limit: 128m
+    cpus: 0.10
+    command: ["asm-scope-importer"]
+    environment:
+      ASM_PROGRAMS_DIR: /runtime/programs
+      ASM_SCOPE_INBOX_DIR: /scope-inbox
+      ASM_SCOPE_IMPORT_ENABLE_NEW: "true"
+      ASM_SCOPE_IMPORT_POLL_SECONDS: "5"
+      ASM_SCOPE_IMPORT_STABLE_SECONDS: "5"
+      ASM_SCOPE_IMPORT_MAX_BYTES: "5242880"
+      ASM_LOG_LEVEL: ${ASM_LOG_LEVEL:-INFO}
+    volumes:
+      - ./runtime/programs:/runtime/programs
+      - ./scope-inbox:/scope-inbox
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    network_mode: none
+    depends_on:
+      init-scope-config:
+        condition: service_completed_successfully
+    logging: *default-logging
+
+  migrate:
+    image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+    restart: "no"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      PGHOST: postgres
+      POSTGRES_DB: asm
+      POSTGRES_USER: asm
+    secrets:
+      - postgres_password
+    volumes:
+      - ./migrations:/migrations:ro
+      - ./ops/apply-migrations.sh:/usr/local/bin/apply-migrations:ro
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    entrypoint: ["/usr/local/bin/apply-migrations"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      data:
+        ipv4_address: 172.30.80.12
+    logging: *default-logging
+
+  init-runtime-role:
+    image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+    restart: "no"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      PGHOST: postgres
+      POSTGRES_DB: asm
+      POSTGRES_USER: asm
+    secrets:
+      - postgres_password
+      - runtime_password
+      - api_database_password
+    volumes:
+      - ./ops/init-runtime-role.sh:/usr/local/bin/init-runtime-role:ro
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    entrypoint: ["/usr/local/bin/init-runtime-role"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      data:
+        ipv4_address: 172.30.80.11
+    logging: *default-logging
+
+  scheduler:
+    <<: *app-common
+    build:
+      context: .
+    command: ["asm-scheduler"]
+    pids_limit: 96
+    mem_limit: 256m
+    cpus: 0.25
+    networks:
+      data:
+        ipv4_address: 172.30.80.20
+      queue:
+        ipv4_address: 172.30.83.20
+
+  worker:
+    <<: *app-common
+    # The controller needs these capabilities to drop each scanner subprocess
+    # to UID 10002 and reap anything it leaves behind. Scanner tools never run
+    # as root and cannot read the root:10001 secrets.
+    user: "0:10001"
+    command: ["asm-worker"]
+    pids_limit: 512
+    mem_limit: 4g
+    cpus: 2.5
+    shm_size: 512m
+    cap_add: ["CHOWN", "FOWNER", "KILL", "SETGID", "SETPCAP", "SETUID"]
+    environment: *runtime-environment
+    volumes:
+      - ./config:/app/config:ro
+      - ./runtime/programs:/runtime/programs:ro
+      - evidence:/data/evidence
+      - bbot_home_v3:/home/scanner
+      - ./secrets/bbot_secrets.yml:/home/scanner/.config/bbot/secrets.yml:ro
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /data/tmp:size=512m,mode=1777
+    networks:
+      data:
+        ipv4_address: 172.30.80.30
+      egress:
+        ipv4_address: 172.30.81.30
+      queue:
+        ipv4_address: 172.30.83.30
+
+  api:
+    image: ${ASM_IMAGE:?set ASM_IMAGE to recon-asm/controller:<git-sha>}
+    restart: "on-failure:5"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 384m
+    cpus: 0.40
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    environment:
+      ASM_DATABASE_HOST: postgres
+      ASM_DATABASE_NAME: asm
+      ASM_DATABASE_USER: asm_api
+      ASM_DATABASE_PASSWORD_FILE: /run/secrets/api_database_password
+      ASM_API_TOKEN_FILE: /run/secrets/api_token
+      ASM_WEBHOOK_URL_FILE: /run/secrets/webhook_url
+      ASM_API_ALLOWED_HOSTS: localhost,127.0.0.1,api,api-ui
+      ASM_API_INSTANCE_ID: api-1
+      ASM_PROGRAMS_DIR: /runtime/programs
+      ASM_SCOPE_INBOX_DIR: /scope-inbox/incoming
+      ASM_NUCLEI_ALLOWLIST: /app/config/nuclei-allowlist.txt
+      ASM_LOG_LEVEL: ${ASM_LOG_LEVEL:-INFO}
+    secrets:
+      - api_database_password
+      - api_token
+      - webhook_url
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    volumes:
+      - ./config:/app/config:ro
+      - ./runtime/programs:/runtime/programs:ro
+      - ./scope-inbox/incoming:/scope-inbox/incoming
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init-runtime-role:
+        condition: service_completed_successfully
+      init-scope-config:
+        condition: service_completed_successfully
+    networks:
+      admin:
+        ipv4_address: 172.30.82.40
+      egress:
+        ipv4_address: 172.30.81.40
+      ui:
+        ipv4_address: 172.30.84.10
+        aliases:
+          - api-ui
+    logging: *default-logging
+
+  dashboard:
+    image: ${ASM_IMAGE:?set ASM_IMAGE to recon-asm/controller:<git-sha>}
+    restart: "on-failure:5"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 96
+    mem_limit: 256m
+    cpus: 0.30
+    command: ["uvicorn", "app.console.main:create_console", "--factory", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+    environment:
+      ASM_API_BASE_URL: http://api-ui:8000
+      ASM_API_TOKEN_FILE: /run/secrets/api_token
+      ASM_CONSOLE_ALLOWED_HOSTS: localhost,127.0.0.1,[::1]
+    secrets:
+      - api_token
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      egress:
+        ipv4_address: 172.30.81.20
+      ui:
+        ipv4_address: 172.30.84.20
+    logging: *default-logging
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  runtime_password:
+    file: ./secrets/runtime_password
+  api_database_password:
+    file: ./secrets/api_database_password
+  api_token:
+    file: ./secrets/api_token
+  redis_password:
+    file: ./secrets/redis_password
+  redis_acl:
+    file: ./secrets/redis_acl
+  webhook_url:
+    file: ./secrets/webhook_url
+
+volumes:
+  postgres_data:
+  evidence:
+  bbot_home_v3:
+
+networks:
+  data:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-asm-data
+    ipam:
+      config:
+        - subnet: 172.30.80.0/24
+  egress:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-asm-egress
+    ipam:
+      config:
+        - subnet: 172.30.81.0/24
+  admin:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-asm-admin
+    ipam:
+      config:
+        - subnet: 172.30.82.0/24
+  queue:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-asm-queue
+    ipam:
+      config:
+        - subnet: 172.30.83.0/24
+  ui:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-asm-ui
+    ipam:
+      config:
+        - subnet: 172.30.84.0/24

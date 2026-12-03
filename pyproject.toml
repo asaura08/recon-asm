@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "recon-asm"
+version = "0.5.0"
+description = "Stateful, scope-first attack surface monitoring for bug bounty programs"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+  "asyncer>=0.0.12,<1",
+  "fastapi==0.141.1",
+  "httpx>=0.28.1,<1",
+  "psycopg[binary,pool]>=3.3.3,<3.4",
+  "pydantic>=2.12,<3",
+  "PyYAML>=6.0.3,<7",
+  "redis>=8.1,<9",
+  "typer>=0.20,<1",
+  "uvicorn[standard]>=0.54,<0.55",
+]
+
+[project.urls]
+Repository = "https://github.com/asaura08/recon-asm"
+Issues = "https://github.com/asaura08/recon-asm/issues"
+
+[project.scripts]
+asmctl = "app.cli:app"
+asm-scheduler = "app.workers.scheduler:main"
+asm-scope-importer = "app.workers.scope_importer:main"
+asm-worker = "app.workers.worker:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=9.0,<10",
+  "pytest-asyncio>=1.2,<2",
+  "ruff>=0.13,<1",
+  "shellcheck-py==0.11.0.1",
+  "ty>=0.0.1a20,<1",
+]
+
+[tool.fastapi]
+entrypoint = "app.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app", "src/recon_asm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = [".", "src"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["ASYNC", "B", "E", "F", "I", "UP"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
